@@ -3,11 +3,13 @@ from datetime import datetime, timezone
 from datasette import hookimpl, Response
 from datasette.permissions import Action
 from datasette.resources import DatabaseResource
+from datasette.utils import tilde_decode
 from datasette.utils.asgi import asgi_send_file
 import itsdangerous
 from jinja2.filters import do_filesizeformat
 import pathlib
 import shutil
+import sys
 import tempfile
 import time
 
@@ -15,6 +17,13 @@ SIGNED_URL_TTL = 3600
 
 TMP_PREFIX = "datasette-export-database-"
 tmp_dir = tempfile.gettempdir()
+
+EXPORT_SCRIPT = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("VACUUM INTO ?", [sys.argv[2]])
+conn.close()
+"""
 
 
 @hookimpl
@@ -52,8 +61,13 @@ def cleanup_task_sync():
 
 @hookimpl
 async def export_database(datasette, request, send):
-    database = request.url_vars["database"]
-    db = datasette.get_database(database)
+    # The name as it appears in the URL is also safe to use in filenames
+    encoded_name = request.url_vars["database"]
+    database = tilde_decode(encoded_name)
+    try:
+        db = datasette.get_database(database)
+    except KeyError:
+        return Response.text("Database not found", status=404)
     db_path = db.path
     if db_path is None:
         # Must be _internal or an in-memory database
@@ -87,7 +101,7 @@ async def export_database(datasette, request, send):
     with tempfile.NamedTemporaryFile(
         prefix="{}{}".format(
             TMP_PREFIX,
-            database,
+            encoded_name,
         ),
         suffix=".db",
         delete=False,
@@ -95,34 +109,40 @@ async def export_database(datasette, request, send):
     ) as tmp_file:
         new_db_path = tmp_file.name
 
-    # Create the Python command to execute in a subprocess
-    command = f"python -c \"import sqlite3; conn = sqlite3.connect('{db_path}'); conn.execute('VACUUM INTO \\\"{new_db_path}\\\"'); conn.close()\""
+    try:
+        # This is not run using a shell, and the paths are passed as arguments,
+        # so nothing in them can be treated as code
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",  # Do not import modules from the current directory
+            "-c",
+            EXPORT_SCRIPT,
+            str(db_path),
+            new_db_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
 
-    # Run the command in a subprocess using asyncio
-    proc = await asyncio.create_subprocess_shell(
-        command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
+        # Wait for the subprocess to complete
+        stdout, stderr = await proc.communicate()
 
-    # Wait for the subprocess to complete
-    stdout, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            # Handle any errors that occurred during the subprocess execution
+            error_message = stderr.decode().strip()
+            return Response.text(error_message, status=500)
 
-    # Check if the subprocess completed successfully
-    if proc.returncode == 0:
         await asgi_send_file(
             send,
             new_db_path,
             filename="{}-{}.db".format(
-                database, datetime.now(timezone.utc).strftime("%Y-%m-%d-%H-%M")
+                encoded_name, datetime.now(timezone.utc).strftime("%Y-%m-%d-%H-%M")
             ),
             content_type="application/octet-stream",
             chunk_size=4096,
         )
+    finally:
         # Now delete the temp file
-        pathlib.Path(new_db_path).unlink()
-    else:
-        # Handle any errors that occurred during the subprocess execution
-        error_message = stderr.decode().strip()
-        return Response.text(error_message, status=500)
+        pathlib.Path(new_db_path).unlink(missing_ok=True)
 
 
 @hookimpl
