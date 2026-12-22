@@ -1,9 +1,11 @@
 import asyncio
 from datasette.app import Datasette
-import httpx
+import datasette_export_database
+import html
 import os
 import pathlib
 import pytest
+import re
 import tempfile
 import time
 import shutil
@@ -153,3 +155,70 @@ async def test_signature_tied_to_actor(db_path):
         cookies=root_cookies,
     )
     assert good_response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    (
+        "$(touch marker)/data.db",
+        "`touch marker`/data.db",
+        "it's/data.db",
+        'a "quoted" folder/data.db',
+        "folder/my data.db",
+        "folder/$(touch marker).db",
+        'folder/it\'s "data".v2.db',
+    ),
+)
+async def test_paths_are_not_treated_as_code(path, tmp_path, monkeypatch):
+    if os.name == "nt" and '"' in path:
+        pytest.skip("Not a valid path on Windows")
+    monkeypatch.chdir(tmp_path)
+    # These must not be used either
+    monkeypatch.setenv("PATH", "")
+    pathlib.Path("sqlite3.py").write_text("open('marker', 'w')")
+    pathlib.Path(path).parent.mkdir()
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute("create table t (id integer primary key)")
+    conn.close()
+
+    datasette = Datasette([path], config={"permissions": {"export-database": True}})
+    await datasette.invoke_startup()
+    name = pathlib.Path(path).stem
+    assert name in datasette.databases
+    page = await datasette.client.get(datasette.urls.database(name))
+    href = html.unescape(
+        re.search(r'href="([^"]+/export-database[^"]+)"', page.text).group(1)
+    )
+    response = await datasette.client.get(href)
+    assert response.status_code == 200, response.text
+    pathlib.Path("restored.db").write_bytes(response.content)
+    conn = sqlite3.connect("restored.db")
+    assert conn.execute("select name from sqlite_master").fetchall() == [("t",)]
+    conn.close()
+    assert not pathlib.Path("marker").exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_export_does_not_leave_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(datasette_export_database, "tmp_dir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    path = tmp_path / "data.db"
+    sqlite3.connect(path).execute("create table t (id integer primary key)")
+    datasette = Datasette(
+        [str(path)], config={"permissions": {"export-database": True}}
+    )
+    await datasette.invoke_startup()
+    page = await datasette.client.get("/data")
+    signature = page.text.split("/export-database?s=")[1].split('"')[0]
+    path.write_bytes(b"This is not a database" * 100)
+    response = await datasette.client.get("/data/-/export-database?s=" + signature)
+    assert response.status_code == 500
+    assert not list((tmp_path / "tmp").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_database_not_found():
+    response = await Datasette().client.get("/missing/-/export-database")
+    assert response.status_code == 404
